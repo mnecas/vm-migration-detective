@@ -1,10 +1,10 @@
 package inspection
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -57,20 +57,28 @@ func openNBDProxy(ctx context.Context, remoteURL, tlsCertificates string, logger
 		proxyURI = u.String()
 	}
 
-	cmd := cmdbuilder.New().
+	caps := probeNBDKitCaps()
+	nbdkitCmd := cmdbuilder.New().
 		WithLogger(logger).
+		SetEnv("LANG", "C").
 		Flag("-U", socketPath).
 		Add("--foreground").
 		Add("--exit-with-parent").
 		Add("-r").
+		Add("--verbose").
+		Flag("--threads", "16").
+		Flag("-D", "nbdkit.backend.datapath=0")
+	appendNBDKitV2VFilters(nbdkitCmd, caps)
+	nbdkitCmd.
 		Add("nbd").
 		Add("uri="+proxyURI).
-		Add("tls-certificates="+tlsCertificates).
-		Command(ctx, "nbdkit")
+		Add("tls-certificates="+tlsCertificates)
+	appendNBDKitV2VFilterArgs(nbdkitCmd, caps)
 
-	var stderrBuf, stdoutBuf bytes.Buffer
-	cmd.Stdout = &stdoutBuf
-	cmd.Stderr = &stderrBuf
+	cmd := nbdkitCmd.Command(ctx, "nbdkit")
+	// Inherit streams like virt-v2v so mid-run nbdkit errors appear in the pod log.
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("failed to start nbdkit nbd proxy: %w", err)
 	}
@@ -80,8 +88,6 @@ func openNBDProxy(ctx context.Context, remoteURL, tlsCertificates string, logger
 		socketPath: socketPath,
 		cmd:        cmd,
 		logger:     logger,
-		stderrBuf:  &stderrBuf,
-		stdoutBuf:  &stdoutBuf,
 	}
 	if err := session.WaitForReady(30 * time.Second); err != nil {
 		session.Close()

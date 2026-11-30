@@ -1,7 +1,6 @@
 package inspection
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"net/url"
@@ -27,8 +26,6 @@ type NBDKitSession struct {
 	passwordFile string // Temporary password file path
 	cmd          *exec.Cmd
 	logger       *logrus.Logger
-	stderrBuf    *bytes.Buffer
-	stdoutBuf    *bytes.Buffer
 }
 
 // OpenWithNBDKitVDDK opens a VMware snapshot using nbdkit with the available transport.
@@ -163,12 +160,24 @@ func openWithNBDKit(
 		return nil, fmt.Errorf("failed to create password file: %w", err)
 	}
 
+	// Match virt-v2v's VDDK nbdkit setup: verbose logging, datapath quieting,
+	// threads, and the retry/blocksize/cow/multi-conn filter stack.
+	caps := probeNBDKitCaps()
 	nbdkitCmd := cmdbuilder.New().
 		WithLogger(logger).
+		SetEnv("LANG", "C").
 		Flag("-U", socketPath).
 		Add("--foreground").
 		Add("--exit-with-parent").
 		Add("-r").
+		Add("--verbose").
+		Flag("--threads", "16").
+		Flag("-D", "nbdkit.backend.datapath=0")
+	if nbdkitPlugin == "vddk" {
+		nbdkitCmd.Flag("-D", "vddk.datapath=0").Flag("-D", "vddk.stats=1")
+	}
+	appendNBDKitV2VFilters(nbdkitCmd, caps)
+	nbdkitCmd.
 		Add(nbdkitPlugin).
 		Add(fmt.Sprintf("server=%s", vcenterHost)).
 		Add(fmt.Sprintf("user=%s", username)).
@@ -178,6 +187,7 @@ func openWithNBDKit(
 		Add(fmt.Sprintf("file=%s", diskFile)).
 		AddIf(nbdkitPlugin == "vddk", fmt.Sprintf("libdir=%s", vddkLibDir)).
 		AddIf(thumbprint != "", fmt.Sprintf("thumbprint=%s", thumbprint))
+	appendNBDKitV2VFilterArgs(nbdkitCmd, caps)
 
 	if logger != nil {
 		logger.WithFields(logrus.Fields{
@@ -192,15 +202,9 @@ func openWithNBDKit(
 
 	// nbdkit is a long-lived server process; Start() not Run().
 	cmd := nbdkitCmd.Command(ctx, "nbdkit")
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
 
-	// Capture both stdout and stderr to check for errors
-	stdoutBuf := &bytes.Buffer{}
-	stderrBuf := &bytes.Buffer{}
-	cmd.Stderr = stderrBuf
-	cmd.Stdout = stdoutBuf
-
-	// Start nbdkit
-	// nbdkit is a long-lived server process so Start() not Run()
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("failed to start nbdkit: %w", err)
 	}
@@ -216,24 +220,10 @@ func openWithNBDKit(
 
 	// Check if process has exited by sending signal 0 (doesn't kill, just checks)
 	if err := cmd.Process.Signal(os.Signal(syscall.Signal(0))); err != nil {
-		// Process has exited, read stderr and stdout for error messages
-		stderrOutput := stderrBuf.String()
-		stdoutOutput := stdoutBuf.String()
 		if logger != nil {
-			logger.WithFields(logrus.Fields{
-				"stderr":      stderrOutput,
-				"stdout":      stdoutOutput,
-				"socket_path": socketPath,
-			}).Error("nbdkit process exited immediately")
+			logger.WithField("socket_path", socketPath).Error("nbdkit process exited immediately; see nbdkit output above")
 		}
-		errorMsg := "nbdkit process exited immediately"
-		if stderrOutput != "" {
-			errorMsg += fmt.Sprintf(" (stderr: %s)", stderrOutput)
-		}
-		if stdoutOutput != "" {
-			errorMsg += fmt.Sprintf(" (stdout: %s)", stdoutOutput)
-		}
-		return nil, fmt.Errorf("%s", errorMsg)
+		return nil, fmt.Errorf("nbdkit process exited immediately; see nbdkit output above")
 	}
 
 	// Build NBD URL using Unix socket format (matching origin/main)
@@ -245,8 +235,6 @@ func openWithNBDKit(
 		passwordFile: passwordFile,
 		cmd:          cmd,
 		logger:       logger,
-		stderrBuf:    stderrBuf,
-		stdoutBuf:    stdoutBuf,
 	}, nil
 }
 
@@ -299,41 +287,14 @@ func (s *NBDKitSession) WaitForReady(timeout time.Duration) error {
 		}
 	}
 
-	checkCount := 0
 	for time.Now().Before(deadline) {
-		checkCount++
-
 		// Check if process is still running
 		if s.cmd != nil && s.cmd.Process != nil {
 			if err := s.cmd.Process.Signal(os.Signal(syscall.Signal(0))); err != nil {
-				// Process died, get error output
-				errorDetails := ""
-				if s.stderrBuf != nil {
-					errorDetails = s.stderrBuf.String()
-				}
-				if s.stdoutBuf != nil && errorDetails == "" {
-					errorDetails = s.stdoutBuf.String()
-				}
 				if s.logger != nil {
-					s.logger.WithFields(logrus.Fields{
-						"stderr":      errorDetails,
-						"socket_path": s.socketPath,
-					}).Error("nbdkit process died while waiting for NBD server")
+					s.logger.WithField("socket_path", s.socketPath).Error("nbdkit process died while waiting for NBD server; see nbdkit output above")
 				}
-				if errorDetails != "" {
-					return fmt.Errorf("nbdkit process died while waiting for NBD server: %w (output: %s)", err, errorDetails)
-				}
-				return fmt.Errorf("nbdkit process died while waiting for NBD server: %w", err)
-			}
-		}
-
-		// Periodically log nbdkit output for debugging (every 5 seconds)
-		if s.logger != nil && checkCount%10 == 0 {
-			if s.stderrBuf != nil && s.stderrBuf.Len() > 0 {
-				s.logger.WithField("stderr", s.stderrBuf.String()).Debug("nbdkit stderr output")
-			}
-			if s.stdoutBuf != nil && s.stdoutBuf.Len() > 0 {
-				s.logger.WithField("stdout", s.stdoutBuf.String()).Debug("nbdkit stdout output")
+				return fmt.Errorf("nbdkit process died while waiting for NBD server: %w; see nbdkit output above", err)
 			}
 		}
 
@@ -351,54 +312,17 @@ func (s *NBDKitSession) WaitForReady(timeout time.Duration) error {
 	// Final check - did the process die?
 	if s.cmd != nil && s.cmd.Process != nil {
 		if err := s.cmd.Process.Signal(os.Signal(syscall.Signal(0))); err != nil {
-			// Try to read any error output
-			errorDetails := ""
-			if s.stderrBuf != nil {
-				errorDetails = s.stderrBuf.String()
-			}
-			if s.stdoutBuf != nil && errorDetails == "" {
-				errorDetails = s.stdoutBuf.String()
-			}
 			if s.logger != nil {
-				s.logger.WithFields(logrus.Fields{
-					"stderr":      errorDetails,
-					"socket_path": s.socketPath,
-				}).Error("nbdkit process died while waiting for NBD server")
+				s.logger.WithField("socket_path", s.socketPath).Error("nbdkit process died while waiting for NBD server; see nbdkit output above")
 			}
-			if errorDetails != "" {
-				return fmt.Errorf("nbdkit process died: %w (NBD server not ready after %v, error: %s)", err, timeout, errorDetails)
-			}
-			return fmt.Errorf("nbdkit process died: %w (NBD server not ready after %v)", err, timeout)
+			return fmt.Errorf("nbdkit process died: %w (NBD server not ready after %v); see nbdkit output above", err, timeout)
 		}
 	}
 
-	// Log that process is running but socket is not accessible
-	errorDetails := ""
-	if s.stderrBuf != nil {
-		errorDetails = s.stderrBuf.String()
-	}
-	if s.stdoutBuf != nil && errorDetails == "" {
-		errorDetails = s.stdoutBuf.String()
-	}
-
 	if s.logger != nil {
-		s.logger.WithFields(logrus.Fields{
-			"socket_path": s.socketPath,
-			"stderr":      errorDetails,
-			"stdout": func() string {
-				if s.stdoutBuf != nil {
-					return s.stdoutBuf.String()
-				}
-				return ""
-			}(),
-		}).Error("NBD server process running but socket not accessible")
+		s.logger.WithField("socket_path", s.socketPath).Error("NBD server process running but socket not accessible; see nbdkit output above")
 	}
-
-	// Include nbdkit error output in the error message
-	if errorDetails != "" {
-		return fmt.Errorf("NBD server not ready after %v (process still running, but socket %s not accessible). nbdkit output: %s", timeout, s.socketPath, errorDetails)
-	}
-	return fmt.Errorf("NBD server not ready after %v (process still running, but socket %s not accessible)", timeout, s.socketPath)
+	return fmt.Errorf("NBD server not ready after %v (process still running, but socket %s not accessible); see nbdkit output above", timeout, s.socketPath)
 }
 
 func bracketIPv6(host string) string {
